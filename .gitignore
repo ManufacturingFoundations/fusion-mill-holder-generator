@@ -1,0 +1,31 @@
+# Local environment
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.pyc
+*.pyo
+*.pyd
+
+# CAD samples and generated models
+sample_CADfiles/
+sample_CADfiles_excluded/
+sample_JSONfiles/
+docs/
+*.step
+*.stp
+*.STEP
+*.STP
+
+# Generated outputs, logs, and review artifacts
+output/
+output_*/
+_workers/
+*.json
+*.csv
+*.png
+*.log
+*.tmp
+
+# Local phase-verification scripts that depend on private samples
+scripts/
