@@ -31,6 +31,14 @@ from fusion_json import (  # noqa: E402
     worker_count,
     write_library,
 )
+from gauge_db import (  # noqa: E402
+    apply_holder_cut,
+    decide_row,
+    load_gauge_dbs,
+    parse_cut_categories,
+    write_review_log,
+)
+from outlier_check import check_holder_outliers  # noqa: E402
 
 for _font in (r"C:\Windows\Fonts\YuGothM.ttc", r"C:\Windows\Fonts\meiryo.ttc", r"C:\Windows\Fonts\msgothic.ttc"):
     if Path(_font).is_file():
@@ -114,6 +122,25 @@ def save_plot(path, dense, segments, title):
     fig.tight_layout()
     fig.savefig(path, dpi=120)
     plt.close(fig)
+
+
+def apply_outlier_warnings(row):
+    holder = row.get("holder") or {}
+    segments = holder.get("segments") or row.get("plot_segments") or []
+    if not segments:
+        return
+    warnings = check_holder_outliers(
+        segments,
+        row.get("gauge_length"),
+        row.get("standard") or "",
+    )
+    if not warnings:
+        return
+    extra = "; ".join(warnings)
+    existing = row.get("warning") or ""
+    row["warning"] = extra if not existing else existing + "; " + extra
+    if row.get("status") not in {"failed", "timeout"}:
+        row["status"] = "warning"
 
 
 def classify(row):
@@ -216,10 +243,25 @@ def parse_args(argv):
         help="低信頼とシャンク未検出を JSON から外す。既定でも同じ動作です",
     )
     parser.add_argument("--plots", action="store_true", help="レビュー PNG を出力する。既定は出力しない")
+    parser.add_argument(
+        "--gauge-db",
+        action="append",
+        default=[],
+        help="ゲージライン CSV。複数指定可。未指定ならカットせずフルレングスで出力する",
+    )
+    parser.add_argument(
+        "--cut-categories",
+        action="append",
+        default=[],
+        help="カットする category_id。カンマ区切りまたは複数指定。--gauge-db 指定時に省略するとカットしない",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv=None):
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            _stream.reconfigure(encoding="utf-8", errors="replace")
     argv = sys.argv[1:] if argv is None else argv
     if argv and argv[0] == "--worker":
         worker_main(argv[1:])
@@ -234,6 +276,14 @@ def main(argv=None):
     if args.tol <= 0.0 or args.max_segments < 1 or args.timeout < 1:
         print("--tol、--max-segments、--timeout は正の値にしてください", flush=True)
         return 2
+    gauge_db = None
+    cut_categories = parse_cut_categories(args.cut_categories)
+    if args.gauge_db:
+        try:
+            gauge_db = load_gauge_dbs(args.gauge_db)
+        except (OSError, ValueError) as error:
+            print(str(error), flush=True)
+            return 2
 
     output_folder.mkdir(parents=True, exist_ok=True)
     worker_dir = output_folder / "_workers"
@@ -299,7 +349,43 @@ def main(argv=None):
 
     grouped = {}
     issues = []
+    review_rows = []
+    gauge_counts = {"cut": 0, "category_skipped": 0, "review": 0}
     for row in rows:
+        if gauge_db is not None:
+            segments = []
+            if row.get("holder"):
+                segments = row["holder"].get("segments") or []
+            elif row.get("plot_segments"):
+                segments = row.get("plot_segments") or []
+            decision = decide_row(
+                gauge_db,
+                row.get("file", ""),
+                segments,
+                cut_categories,
+                vendor=row.get("vendor"),
+            )
+            row["gauge_db_status"] = decision["status"]
+            if decision["status"] in {"NOT_FOUND", "DB_NEEDS_REVIEW"}:
+                review_rows.append({
+                    "file": row.get("file", ""),
+                    "model_norm": decision["model_norm"],
+                    "status": decision["status"],
+                    "reason": decision["reason"],
+                })
+                gauge_counts["review"] += 1
+            elif decision["category_skipped"]:
+                gauge_counts["category_skipped"] += 1
+            elif decision["cut"] and row.get("exported") and row.get("holder"):
+                holder, cut = apply_holder_cut(row["holder"], decision["gauge_length_mm"])
+                if cut:
+                    row["holder"] = holder
+                    row["gauge_length"] = holder["gaugeLength"]
+                    row["segment_count"] = len(holder["segments"])
+                    if row.get("plot_segments"):
+                        row["plot_segments"] = holder["segments"]
+                    gauge_counts["cut"] += 1
+        apply_outlier_warnings(row)
         if args.plots and row.get("plot_dense") and row.get("plot_segments"):
             png_name = "{}_{}.png".format(row.get("group", "holder"), Path(row["file"]).stem)
             save_plot(
@@ -324,6 +410,8 @@ def main(argv=None):
 
     write_csv(output_folder / "summary.csv", rows)
     write_csv(output_folder / "issues.csv", issues)
+    if gauge_db is not None:
+        write_review_log(output_folder / "gauge_db_review_log.csv", review_rows)
     if worker_dir.exists():
         shutil.rmtree(worker_dir)
 
@@ -341,6 +429,16 @@ def main(argv=None):
         ),
         flush=True,
     )
+    if gauge_db is not None:
+        print(
+            "gauge total {} cut {} category_skipped {} review {}".format(
+                len(rows),
+                gauge_counts["cut"],
+                gauge_counts["category_skipped"],
+                gauge_counts["review"],
+            ),
+            flush=True,
+        )
     for path in written:
         print("wrote {}".format(path), flush=True)
     return 0 if counts["failed"] == 0 and counts["timeout"] == 0 else 1

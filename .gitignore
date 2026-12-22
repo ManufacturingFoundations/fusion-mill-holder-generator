@@ -6,6 +6,11 @@ __pycache__/
 *.pyc
 *.pyo
 *.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
 
 # CAD samples and generated models
 sample_CADfiles/
@@ -24,8 +29,23 @@ _workers/
 *.json
 *.csv
 *.png
+!assets/*.png
 *.log
 *.tmp
+*.bak
+*.bak-*
 
 # Local phase-verification scripts that depend on private samples
 scripts/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+Desktop.ini
+.idea/
+.vscode/
+*.code-workspace
+
+# Secrets
+.env
+.env.*

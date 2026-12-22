@@ -11,8 +11,10 @@ import time
 from pathlib import Path
 
 import numpy as np
+from OCP.Bnd import Bnd_Box
 from OCP.BRep import BRep_Tool
 from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Surface
+from OCP.BRepBndLib import BRepBndLib
 from OCP.BRepClass import BRepClass_FaceClassifier
 from OCP.BRepGProp import BRepGProp
 from OCP.BRepLProp import BRepLProp_SLProps
@@ -59,6 +61,13 @@ UV_GRID = 17
 HEAVY_FACE_TRIS = 20000
 PROBE_MESH = (0.05, 0.2)
 SPLINE_GAP_MM = 0.005
+FACE_BBOX_MARGIN_MM = 0.2
+MESH_BBOX_MARGIN_MM = 1.0
+FALLBACK_RADIUS_GUARD_MM = 2.0
+try:
+    from OCP.BRepTopAdaptor import BRepTopAdaptor_FClass2d
+except ImportError:
+    BRepTopAdaptor_FClass2d = None
 
 
 def _xyz(point):
@@ -389,26 +398,89 @@ def _missing_triangulation(shape):
     return missing
 
 
-def _sample_face_grid(face, vertices, edges):
+def _face_bounds(face, margin):
+    box = Bnd_Box()
+    BRepBndLib.Add_s(face, box, True)
+    if box.IsVoid():
+        return None
+    return (
+        float(box.GetXMin()) - margin,
+        float(box.GetYMin()) - margin,
+        float(box.GetZMin()) - margin,
+        float(box.GetXMax()) + margin,
+        float(box.GetYMax()) + margin,
+        float(box.GetZMax()) + margin,
+    )
+
+
+def _array_bounds(points, margin):
+    low = points.min(axis=0) - margin
+    high = points.max(axis=0) + margin
+    return (float(low[0]), float(low[1]), float(low[2]), float(high[0]), float(high[1]), float(high[2]))
+
+
+def _inside_bounds(point, bounds):
+    if bounds is None:
+        return True
+    return (
+        bounds[0] <= point[0] <= bounds[3]
+        and bounds[1] <= point[1] <= bounds[4]
+        and bounds[2] <= point[2] <= bounds[5]
+    )
+
+
+def _make_face_classifier(face):
+    # OCCT の FClass2d。この OCP ビルドに無いときは FaceClassifier が同じ判定をする。
+    if BRepTopAdaptor_FClass2d is not None:
+        return BRepTopAdaptor_FClass2d(face, 1.0e-6)
+    return BRepClass_FaceClassifier()
+
+
+def _uv_inside_face(classifier, face, u, v):
+    point = gp_Pnt2d(u, v)
+    if BRepTopAdaptor_FClass2d is not None and isinstance(classifier, BRepTopAdaptor_FClass2d):
+        state = classifier.Perform(point)
+    else:
+        classifier.Perform(face, point, 1.0e-6)
+        state = classifier.State()
+    return state == TopAbs_IN or state == TopAbs_ON
+
+
+def _sample_face_grid(face, vertices, edges, mesh_bounds=None, mesh_center=None, mesh_radius=None):
     adaptor = BRepAdaptor_Surface(face)
     umin, umax, vmin, vmax = BRepTools.UVBounds_s(face)
     transform = face.Location().Transformation()
+    face_bounds = _face_bounds(face, FACE_BBOX_MARGIN_MM)
+    classifier = _make_face_classifier(face)
     grid = []
     for iu in range(UV_GRID):
         row = []
         u = umin + (umax - umin) * iu / (UV_GRID - 1)
         for iv in range(UV_GRID):
             v = vmin + (vmax - vmin) * iv / (UV_GRID - 1)
+            if not _uv_inside_face(classifier, face, u, v):
+                row.append(None)
+                continue
             point = _xyz(adaptor.Value(u, v).Transformed(transform))
+            if not _inside_bounds(point, face_bounds) or not _inside_bounds(point, mesh_bounds):
+                row.append(None)
+                continue
+            if mesh_center is not None and mesh_radius is not None:
+                if float(np.linalg.norm(point - mesh_center)) > mesh_radius + FALLBACK_RADIUS_GUARD_MM:
+                    row.append(None)
+                    continue
             row.append(point)
             vertices.append(point)
         grid.append(row)
     for iu in range(UV_GRID):
         for iv in range(UV_GRID):
-            if iu + 1 < UV_GRID:
-                _add_edge(edges, grid[iu][iv], grid[iu + 1][iv])
-            if iv + 1 < UV_GRID:
-                _add_edge(edges, grid[iu][iv], grid[iu][iv + 1])
+            here = grid[iu][iv]
+            if here is None:
+                continue
+            if iu + 1 < UV_GRID and grid[iu + 1][iv] is not None:
+                _add_edge(edges, here, grid[iu + 1][iv])
+            if iv + 1 < UV_GRID and grid[iu][iv + 1] is not None:
+                _add_edge(edges, here, grid[iu][iv + 1])
 
 
 def _shape_faces(shape):
@@ -561,23 +633,42 @@ def mesh_shape(shape):
     used, missing = _prepare_mesh(shape)
     node_blocks = []
     triangle_blocks = []
-    fallback_vertices = []
-    fallback_edges = []
-    fallback_faces = 0
     offset = 0
-    raw_edges = 0
+    missing_faces = []
     for face in _shape_faces(shape):
         nodes, triangles = _face_mesh_arrays(face)
         if nodes is None:
-            before = len(fallback_edges)
-            _sample_face_grid(face, fallback_vertices, fallback_edges)
-            raw_edges += len(fallback_edges) - before
-            fallback_faces += 1
+            missing_faces.append(face)
             continue
         node_blocks.append(nodes)
         triangle_blocks.append(triangles + offset)
-        raw_edges += 3 * len(triangles)
         offset += len(nodes)
+    mesh_bounds = None
+    mesh_center = None
+    mesh_radius = None
+    if node_blocks:
+        good = np.vstack(node_blocks)
+        mesh_bounds = _array_bounds(good, MESH_BBOX_MARGIN_MM)
+        mesh_center = good.mean(axis=0)
+        mesh_radius = float(np.max(np.linalg.norm(good - mesh_center, axis=1)))
+    fallback_vertices = []
+    fallback_edges = []
+    fallback_faces = 0
+    raw_edges = 0
+    for face in missing_faces:
+        before = len(fallback_edges)
+        _sample_face_grid(
+            face,
+            fallback_vertices,
+            fallback_edges,
+            mesh_bounds,
+            mesh_center,
+            mesh_radius,
+        )
+        raw_edges += len(fallback_edges) - before
+        fallback_faces += 1
+    if node_blocks:
+        raw_edges += 3 * sum(len(block) for block in triangle_blocks)
     if not node_blocks and not fallback_vertices:
         raise RuntimeError("メッシュ頂点がありません")
     vertices = []
@@ -1417,21 +1508,26 @@ def _raise_profile_to_guide(profile, guide_pack):
 
 def _collapse_repaired_profile(profile):
     # はみ出し修復で同じ Z に増えた点は、垂直段差の 2 点だけ残して最大半径へ戻す。
+    # 段差の向きは、直前に残した半径へつなぐ。前後グループの最大径では決めない。
     groups = _group_profile(profile, 1.0e-6)
     collapsed = []
     for index, (z, radii) in enumerate(groups):
         if max(radii) - min(radii) <= STEP_DR_MM:
             collapsed.append((z, max(radii)))
             continue
-        prev_r = max(groups[index - 1][1]) if index else radii[0]
-        next_r = max(groups[index + 1][1]) if index + 1 < len(groups) else radii[-1]
+        incoming = collapsed[-1][1] if collapsed else radii[0]
         r_max = max(radii)
         r_small = min(radii)
-        # 前後が大径側なら、同じ Z に残った内側半径は段差ではない。
-        if abs(prev_r - r_max) <= STEP_DR_MM and abs(next_r - r_max) <= STEP_DR_MM:
+        next_radii = groups[index + 1][1] if index + 1 < len(groups) else [radii[-1]]
+        next_is_large = (
+            max(next_radii) - min(next_radii) <= STEP_DR_MM
+            and abs(max(next_radii) - r_max) <= STEP_DR_MM
+        )
+        # 入りも次も大径側なら、同じ Z に残った内側半径は段差ではない。
+        if abs(incoming - r_max) <= STEP_DR_MM and next_is_large:
             collapsed.append((z, r_max))
             continue
-        if prev_r >= next_r:
+        if abs(incoming - r_max) <= abs(incoming - r_small):
             collapsed.append((z, r_max))
             collapsed.append((z, r_small))
         else:

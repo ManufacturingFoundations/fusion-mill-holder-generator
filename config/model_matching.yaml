@@ -1,0 +1,7 @@
+default:
+  - '__[0-9a-fA-F]{8,}$'
+vendors:
+  Walter:
+    - '^\d{7}_'
+  Seco:
+    - '_Detailed$'

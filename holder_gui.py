@@ -13,6 +13,58 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 ROOT = Path(__file__).resolve().parent
+SRC = ROOT / "src"
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
+
+from gauge_db import load_gauge_dbs  # noqa: E402
+
+APP_USER_MODEL_ID = "ManufacturingFoundations.FusionMillHolderGenerator"
+ICON_PATH = ROOT / "assets" / "holder_generator_icon.ico"
+ICON_PNG_PATH = ROOT / "assets" / "holder_generator_icon.png"
+
+
+def set_windows_app_id(app_id=APP_USER_MODEL_ID):
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(str(app_id))
+        return True
+    except Exception:
+        return False
+
+
+def apply_window_icon(root, icon_path=None, png_path=None):
+    path = Path(icon_path) if icon_path else ICON_PATH
+    png = Path(png_path) if png_path else ICON_PNG_PATH
+    applied = False
+    if path.is_file():
+        try:
+            root.iconbitmap(str(path))
+            applied = True
+        except tk.TclError:
+            pass
+    photo = None
+    for candidate in (png, path):
+        if candidate is None or not Path(candidate).is_file():
+            continue
+        try:
+            photo = tk.PhotoImage(file=str(candidate))
+            break
+        except tk.TclError:
+            photo = None
+        except Exception:
+            photo = None
+    if photo is not None:
+        try:
+            root.iconphoto(True, photo)
+            root._icon_photo = photo
+            applied = True
+        except tk.TclError:
+            pass
+    return applied
+
 PROGRESS_RE = re.compile(r"^\[(\d+)/(\d+)\]")
 FILES_RE = re.compile(r"^files\s+(\d+)\b")
 
@@ -37,6 +89,8 @@ def build_generate_command(
     timeout="60",
     plots=False,
     exclude_low_confidence=True,
+    gauge_dbs=None,
+    cut_categories=None,
 ):
     command = [
         python_executable(),
@@ -63,6 +117,11 @@ def build_generate_command(
         command.append("--plots")
     if exclude_low_confidence:
         command.append("--exclude-low-confidence")
+    for path in gauge_dbs or []:
+        command.extend(["--gauge-db", str(path)])
+    categories = [str(item).strip() for item in (cut_categories or []) if str(item).strip()]
+    if categories:
+        command.extend(["--cut-categories", ",".join(categories)])
     return command
 
 
@@ -112,8 +171,8 @@ class HolderGui:
     def __init__(self, root):
         self.root = root
         self.root.title("Fusion ホルダー生成")
-        self.root.geometry("920x680")
-        self.root.minsize(780, 560)
+        self.root.geometry("980x860")
+        self.root.minsize(820, 700)
         self.process = None
         self.log_queue = queue.Queue()
         self.running = False
@@ -144,17 +203,40 @@ class HolderGui:
         self.plots_var = tk.BooleanVar(value=False)
         self.exclude_var = tk.BooleanVar(value=True)
         self.status_var = tk.StringVar(value="待機中")
+        self.gauge_paths = []
+        self.category_vars = {}
 
         self._path_row(frame, 0, "入力フォルダ", self.input_var, self._browse_input)
         self._path_row(frame, 1, "出力フォルダ", self.output_var, self._browse_output)
 
+        gauge = ttk.LabelFrame(frame, text="ゲージライン CSV（任意）")
+        gauge.grid(row=2, column=0, columnspan=3, sticky="ew", padx=8, pady=6)
+        gauge.columnconfigure(0, weight=1)
+        self.gauge_list = tk.Listbox(gauge, height=3, selectmode="extended")
+        self.gauge_list.grid(row=0, column=0, sticky="ew", padx=6, pady=4)
+        gauge_buttons = ttk.Frame(gauge)
+        gauge_buttons.grid(row=0, column=1, sticky="ns", padx=4, pady=4)
+        ttk.Button(gauge_buttons, text="参照", command=self._add_gauge_db).pack(fill="x", pady=2)
+        ttk.Button(gauge_buttons, text="クリア", command=self._clear_gauge_db).pack(fill="x", pady=2)
+
+        self.category_frame = ttk.LabelFrame(frame, text="カットする category_id")
+        self.category_frame.grid(row=3, column=0, columnspan=3, sticky="ew", padx=8, pady=6)
+        category_buttons = ttk.Frame(self.category_frame)
+        category_buttons.pack(fill="x", padx=6, pady=4)
+        ttk.Button(category_buttons, text="全選択", command=self._select_all_categories).pack(side="left", padx=4)
+        ttk.Button(category_buttons, text="全解除", command=self._clear_all_categories).pack(side="left", padx=4)
+        self.category_box = ttk.Frame(self.category_frame)
+        self.category_box.pack(fill="x", padx=6, pady=4)
+        self.category_hint = ttk.Label(self.category_box, text="CSV を読み込むと category_id が表示されます")
+        self.category_hint.pack(anchor="w")
+
         mode = ttk.LabelFrame(frame, text="処理モード")
-        mode.grid(row=2, column=0, columnspan=3, sticky="ew", padx=8, pady=6)
+        mode.grid(row=4, column=0, columnspan=3, sticky="ew", padx=8, pady=6)
         ttk.Radiobutton(mode, text="単一フォルダ → 1 JSON", variable=self.mode_var, value="single").pack(side="left", padx=8, pady=4)
         ttk.Radiobutton(mode, text="サブフォルダごとに個別 JSON", variable=self.mode_var, value="per-subdir").pack(side="left", padx=8, pady=4)
 
         options = ttk.LabelFrame(frame, text="オプション")
-        options.grid(row=3, column=0, columnspan=3, sticky="ew", padx=8, pady=6)
+        options.grid(row=5, column=0, columnspan=3, sticky="ew", padx=8, pady=6)
         for column in range(4):
             options.columnconfigure(column, weight=1)
         self._option_entry(options, 0, 0, "メーカー名", self.vendor_var)
@@ -166,7 +248,7 @@ class HolderGui:
         ttk.Checkbutton(options, text="低信頼・未検出を分離", variable=self.exclude_var).grid(row=3, column=0, columnspan=2, sticky="w", padx=8, pady=4)
 
         buttons = ttk.Frame(frame)
-        buttons.grid(row=4, column=0, columnspan=3, sticky="ew", padx=8, pady=4)
+        buttons.grid(row=6, column=0, columnspan=3, sticky="ew", padx=8, pady=4)
         self.run_button = ttk.Button(buttons, text="実行", command=self._start_convert)
         self.stop_button = ttk.Button(buttons, text="中止", command=self._stop_process, state="disabled")
         self.open_button = ttk.Button(buttons, text="出力フォルダを開く", command=self._open_convert_output)
@@ -175,10 +257,10 @@ class HolderGui:
         self.open_button.pack(side="left", padx=4)
 
         self.progress = ttk.Progressbar(frame, mode="determinate")
-        self.progress.grid(row=5, column=0, columnspan=3, sticky="ew", padx=8, pady=4)
-        ttk.Label(frame, textvariable=self.status_var).grid(row=6, column=0, columnspan=3, sticky="w", padx=8)
+        self.progress.grid(row=7, column=0, columnspan=3, sticky="ew", padx=8, pady=4)
+        ttk.Label(frame, textvariable=self.status_var).grid(row=8, column=0, columnspan=3, sticky="w", padx=8)
 
-        self.convert_log = self._log_box(frame, 7)
+        self.convert_log = self._log_box(frame, 9)
 
     def _build_merge_tab(self):
         frame = self.merge_tab
@@ -254,6 +336,62 @@ class HolderGui:
         if chosen:
             self.output_var.set(chosen)
 
+    def _add_gauge_db(self):
+        chosen = filedialog.askopenfilenames(
+            title="ゲージライン CSV",
+            filetypes=[("CSV", "*.csv"), ("すべて", "*.*")],
+        )
+        if not chosen:
+            return
+        for path in chosen:
+            if path not in self.gauge_paths:
+                self.gauge_paths.append(path)
+                self.gauge_list.insert("end", path)
+        self._reload_categories()
+
+    def _clear_gauge_db(self):
+        self.gauge_paths = []
+        self.gauge_list.delete(0, "end")
+        self._reload_categories()
+
+    def _reload_categories(self):
+        for child in self.category_box.winfo_children():
+            child.destroy()
+        self.category_vars = {}
+        if not self.gauge_paths:
+            ttk.Label(self.category_box, text="CSV を読み込むと category_id が表示されます").pack(anchor="w")
+            return
+        try:
+            database = load_gauge_dbs(self.gauge_paths)
+        except (OSError, ValueError) as error:
+            ttk.Label(self.category_box, text=str(error)).pack(anchor="w")
+            messagebox.showerror("CSV エラー", str(error))
+            return
+        categories = sorted(database["categories"].items(), key=lambda item: item[0].lower())
+        if not categories:
+            ttk.Label(self.category_box, text="category_id がありません").pack(anchor="w")
+            return
+        for category, count in categories:
+            variable = tk.BooleanVar(value=False)
+            self.category_vars[category] = variable
+            label = category if category else "(空欄)"
+            ttk.Checkbutton(
+                self.category_box,
+                text="{} ({})".format(label, count),
+                variable=variable,
+            ).pack(anchor="w")
+
+    def _select_all_categories(self):
+        for variable in self.category_vars.values():
+            variable.set(True)
+
+    def _clear_all_categories(self):
+        for variable in self.category_vars.values():
+            variable.set(False)
+
+    def _selected_categories(self):
+        return [category for category, variable in self.category_vars.items() if variable.get()]
+
     def _browse_merge_output(self):
         chosen = filedialog.asksaveasfilename(
             title="出力 JSON",
@@ -318,6 +456,8 @@ class HolderGui:
             timeout=self.timeout_var.get().strip() or "60",
             plots=self.plots_var.get(),
             exclude_low_confidence=self.exclude_var.get(),
+            gauge_dbs=list(self.gauge_paths),
+            cut_categories=self._selected_categories(),
         )
         self._start_process(command, self.convert_log, track_progress=True)
 
@@ -427,11 +567,15 @@ class HolderGui:
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
+    set_windows_app_id()
     root = tk.Tk()
+    apply_window_icon(root)
     HolderGui(root)
     if "--self-test" in argv:
         root.update_idletasks()
         root.update()
+        applied = apply_window_icon(root)
+        print("icon {}".format("yes" if applied else "no"), flush=True)
         root.destroy()
         return 0
     root.mainloop()
