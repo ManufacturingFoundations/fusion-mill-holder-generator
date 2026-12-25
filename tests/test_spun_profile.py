@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -12,26 +13,19 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from spun_profile import _collapse_repaired_profile, analyze_step  # noqa: E402
 
-def _first_existing(*paths):
-    for path in paths:
-        candidate = Path(path)
-        if candidate.is_file():
-            return candidate
-    return Path(paths[0])
+MEGA8N = r"BIG\STEP\bbt30-mega-n-stp_202507\BBT30-MEGA8N-90.stp"
+MEGA6UPE = r"BIG\STEP\bbt30-mega-upe-stp_202507\BBT30-MEGA6UPE-55.stp"
+HMC25S = r"BIG\STEP\bbt30-hmc-s-stp_202507\BBT30-HMC25S-90.stp"
 
 
-MEGA8N = _first_existing(
-    r"D:\ホルダーライブラリ作成\BIG\STEP\bbt30-mega-n-stp_202507\BBT30-MEGA8N-90.stp",
-    r"P:\モデルデータ\ホルダー\BIG\STEP\bbt30-mega-n-stp_202507\BBT30-MEGA8N-90.stp",
-)
-MEGA6UPE = _first_existing(
-    r"D:\ホルダーライブラリ作成\BIG\STEP\bbt30-mega-upe-stp_202507\BBT30-MEGA6UPE-55.stp",
-    r"P:\モデルデータ\ホルダー\BIG\STEP\bbt30-mega-upe-stp_202507\BBT30-MEGA6UPE-55.stp",
-)
-HMC25S = _first_existing(
-    r"D:\ホルダーライブラリ作成\BIG\STEP\bbt30-hmc-s-stp_202507\BBT30-HMC25S-90.stp",
-    r"P:\モデルデータ\ホルダー\BIG\STEP\bbt30-hmc-s-stp_202507\BBT30-HMC25S-90.stp",
-)
+def _require_step(relative):
+    root = os.environ.get("HOLDER_TEST_ROOT", "").strip()
+    if not root:
+        pytest.skip("HOLDER_TEST_ROOT が未設定です")
+    path = Path(root) / relative
+    if not path.is_file():
+        pytest.skip("STEP がありません: {}".format(relative))
+    return path
 
 
 def _same_z_pairs(profile, tol=1.0e-6):
@@ -94,9 +88,8 @@ def test_collapse_drops_inner_radius_between_large_cylinders():
     ]
 
 
-def _assert_step_follows_incoming(path, small_d, large_d):
-    if not path.is_file():
-        pytest.skip("STEP がありません: {}".format(path))
+def _assert_step_follows_incoming(relative, small_d, large_d):
+    path = _require_step(relative)
     profile = analyze_step(str(path))["profile"]
     matches = []
     for index, r0, r1 in _same_z_pairs(profile):
