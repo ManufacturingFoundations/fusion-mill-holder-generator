@@ -27,6 +27,7 @@ output/
 output_*/
 _workers/
 *.json
+!locales/*.json
 *.csv
 *.png
 !assets/*.png

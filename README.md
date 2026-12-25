@@ -1,118 +1,126 @@
-# Fusion ミルツールホルダー自動生成
+[English](README.md) | [日本語](README.ja.md)
 
-STEP のホルダーモデルから、Fusion のツールライブラリへ読み込めるホルダー JSON を作ります。
+# Fusion Mill Tool Holder Generator
 
-This tool builds Fusion holder libraries from STEP models. It reads the spun outer profile, detects the shank and gauge line, and writes version 37 holder JSON.
+Build Fusion tool-library holder JSON from STEP holder models.
 
-## 特徴
+## Features
 
-- 入力は `.step` / `.stp` です。モデルの座標と向きは変えません。
-- 対応規格は 7/24、HSK、CAPTO、KM です。
-- 垂直段差は高さ 0 のセグメントにせず、前後の径差で表します。
-- 1 件の失敗やタイムアウトで、残りの処理は止まりません。
-- 低信頼、またはシャンクを検出できないモデルは、既定で JSON に入れずレポートへ分けます。
+- Input files are `.step` / `.stp`. Model coordinates and orientation are left unchanged.
+- Supported standards are 7/24, HSK, CAPTO, and KM.
+- Vertical steps are stored as diameter changes, not zero-height segments.
+- One failed or timed-out model does not stop the rest of the batch.
+- Low-confidence models, and models whose shank cannot be detected, stay out of the JSON by default and go to the report.
 
-## 前提環境
+## Requirements
 
 - Windows
-- プロジェクト内の仮想環境 `.venv`
-- 依存は `requirements.txt` です。`cadquery-ocp`、`numpy`、`matplotlib` を使います。
+- The project virtual environment `.venv`
+- Dependencies are listed in `requirements.txt`: `cadquery-ocp`, `numpy`, and `matplotlib`.
 
 ```bat
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-## 単一フォルダ
+## Single folder
 
-`--input` の中の STEP を再帰的に探し、`--output` に `<入力フォルダ名>.json` を書きます。`--vendor` を省略すると、入力フォルダ名を vendor にします。
-
-```bat
-.\.venv\Scripts\python.exe generate_holders.py --input C:\path\to\holders\NIKKEN --output C:\path\to\output\nikken
-```
-
-## メーカー別一括
-
-`--per-subdir` では、親フォルダ直下の各サブフォルダを 1 メーカーとして処理し、`<サブフォルダ名>.json` を書きます。
+The tool searches `--input` recursively for STEP files and writes `<input-folder-name>.json` into `--output`. If `--vendor` is omitted, the input folder name is used as the vendor.
 
 ```bat
-.\.venv\Scripts\python.exe generate_holders.py --input C:\path\to\holders --per-subdir --output C:\path\to\output\all
+.\.venv\Scripts\python.exe generate_holders.py --input .\step_models\NIKKEN --output .\output\nikken
 ```
 
-## 主なオプション
+## One JSON per vendor folder
 
-| オプション | 既定 | 内容 |
+With `--per-subdir`, each immediate subfolder of the parent folder is treated as one vendor and written as `<subfolder-name>.json`.
+
+```bat
+.\.venv\Scripts\python.exe generate_holders.py --input .\step_models --per-subdir --output .\output\all
+```
+
+## Main options
+
+| Option | Default | Meaning |
 |---|---|---|
-| `--workers` | 最大 16 | 並列数 |
-| `--timeout` | 60 | 1 件あたりの制限秒 |
-| `--tol` | 0.02 | セグメント簡略化の基準公差 mm |
-| `--max-segments` | 60 | セグメント上限。超えるときだけ公差を緩めます |
-| `--exclude-low-confidence` | 既定でも有効 | 低信頼とシャンク未検出を JSON から外します |
-| `--plots` | OFF | 指定したときだけレビュー PNG を書きます |
-| `--gauge-db` | なし | ゲージライン CSV。複数指定できます。未指定ならカットしません |
-| `--cut-categories` | なし | カットする `category_id`。カンマ区切り、または複数指定。`--gauge-db` 指定時に省略するとカットしません |
+| `--workers` | up to 16 | Worker count |
+| `--timeout` | 60 | Seconds allowed per model |
+| `--tol` | 0.02 | Base simplification tolerance in mm |
+| `--max-segments` | 60 | Segment limit. The tolerance is relaxed only when this is exceeded |
+| `--exclude-low-confidence` | on by default | Keep low-confidence and undetected shanks out of the JSON |
+| `--plots` | off | Write review PNG files only when this is set |
+| `--gauge-db` | none | Gauge-line CSV. May be repeated. Omit it to skip cutting |
+| `--cut-categories` | none | `category_id` values to cut. Comma-separated or repeated. If `--gauge-db` is set and this is omitted, nothing is cut |
 
-完了時に、成功、警告、失敗、タイムアウトの件数と処理時間を表示します。出力フォルダには `summary.csv` を書き、失敗、警告、対象外があれば `issues.csv` にもまとめます。ゲージ長、最大径、薄い円盤、セグメント数、非物理値の外れ値も warning として `issues.csv` に残します。この場合も JSON への出力は続けます。
+At the end, the tool prints success, warning, failure, and timeout counts plus elapsed time. The output folder gets `summary.csv`. Failures, warnings, and excluded models are also written to `issues.csv`. Gauge length, maximum diameter, thin disks, segment count, and non-physical values are recorded as warnings in `issues.csv`. JSON writing still continues in those warning cases.
 
-## ゲージライン CSV
+## Gauge-line CSV
 
-カタログから作ったゲージライン CSV を渡すと、ファイル名（拡張子なし）を大文字化し、英数字以外を除いて照合します。`__` 付きのファイル名は、全体のあと先頭トークンから順に見ます。完全一致しないときだけ、DB の `model_raw` 先頭にあるシャンク表記を外した補助キーで照合します。CSV は UTF-8 と UTF-8 BOM の両方を読めます。メーカー名や category の一覧は CSV から読み、コードには固定しません。
-
-```bat
-.\.venv\Scripts\python.exe generate_holders.py --input C:\path\to\holders\NIKKEN --output C:\path\to\output\nikken --gauge-db C:\path\to\NIKKEN_gauge_db.csv --cut-categories milling_chuck,collet_chuck
-```
-
-- CSV を渡さない場合は、これまでどおりフルレングスで出力します。レビューログも書きません。
-- DB にヒットし、その `category_id` がカット対象のときだけ、スピンドル基準面側から `gauge_length_mm` の位置で先端側を切ります。セグメントの途中で切るときは、上下径を線形補間します。元の全長がゲージ長以下なら切りません。
-- 同一型番でゲージ長が一致し、要確認が立っていない行の `category_id` だけが違う場合は、すべてカット対象なら切り、すべて対象外なら切りません。対象と対象外が混在するときだけ要確認にします。
-- DB にヒットしても category が対象外なら、フルレングスのまま出します。
-- 型番が見つからない場合と、DB 側が要確認または同一型番でゲージ長が矛盾する場合は、カットせずフルレングスで出し、`gauge_db_review_log.csv` に `NOT_FOUND` または `DB_NEEDS_REVIEW` を残します。
-- CSV を渡した実行では、処理総数、カット件数、対象外カテゴリ件数、要レビュー件数も表示します。
-
-## JSON マージ
-
-複数のホルダー JSON を、Fusion ライブラリ 1 つに結合します。同じ `guid` は、`last_modified` が新しい方を残し、同じなら後から読んだ方を残します。出力は `description` 順です。
+When a catalog gauge-line CSV is supplied, file names without the extension are uppercased and non-alphanumeric characters are removed before matching. Names that contain `__` are tried as the full name, then from the first token onward. Only when there is no exact match does the tool use a fallback key that strips a leading shank token from `model_raw`. CSV files may be UTF-8 or UTF-8 BOM. Vendor names and category lists are read from the CSV, not hard-coded.
 
 ```bat
-.\.venv\Scripts\python.exe merge_holder_json.py --input C:\path\to\output\nikken\NIKKEN.json C:\path\to\output\haimer\HAIMER.json --output C:\path\to\output\library.json
+.\.venv\Scripts\python.exe generate_holders.py --input .\step_models\NIKKEN --output .\output\nikken --gauge-db .\gauge_db\NIKKEN_gauge_db.csv --cut-categories milling_chuck,collet_chuck
 ```
 
-フォルダを渡すと、その直下の `*.json` を結合します。
+- Without a CSV, holders are written at full length and no review log is created.
+- A cut happens only when the model matches the DB and its `category_id` is in the cut list. The tip side is cut at `gauge_length_mm` from the spindle gauge face. If the cut falls inside a segment, the upper and lower diameters are interpolated. If the original length is already at or below the gauge length, nothing is cut.
+- If the same model has matching gauge lengths, no review flag, and only `category_id` differs, the tool cuts when every row is a cut category and leaves full length when every row is excluded. Mixed cut and non-cut categories become a review case.
+- A DB hit whose category is not selected stays at full length.
+- Missing models, DB rows marked for review, and the same model with conflicting gauge lengths are left at full length. `gauge_db_review_log.csv` records `NOT_FOUND` or `DB_NEEDS_REVIEW`.
+- A run that uses a CSV also prints the total count, cut count, excluded-category count, and review count.
+
+## JSON merge
+
+Merge several holder JSON files into one Fusion library. For the same `guid`, the newer `last_modified` wins; if the timestamps match, the later file wins. Output is sorted by `description`.
+
+```bat
+.\.venv\Scripts\python.exe merge_holder_json.py --input .\output\nikken\NIKKEN.json .\output\haimer\HAIMER.json --output .\output\library.json
+```
+
+If a folder is given, the tool merges the `*.json` files directly inside it.
 
 ## GUI
 
-`launch_gui.bat` をダブルクリックすると、黒いコンソールを出さずに GUI が開きます。次のコマンドでも起動できます。
+Double-click `launch_gui.bat` to open the GUI without a console window. You can also start it with:
 
 ```bat
 .\.venv\Scripts\python.exe holder_gui.py
 ```
 
-「STEP → JSON 変換」では、入力フォルダ、出力フォルダ、単一フォルダかサブフォルダごとかを選び、「実行」を押します。進捗とログはその場で更新されます。「中止」で処理を止め、「出力フォルダを開く」で結果を確認できます。
+The GUI starts in Japanese when the OS UI language is Japanese, otherwise English. Use the language box at the top to switch between `日本語` and `English` immediately. Strings live in `locales/ja.json` and `locales/en.json`. Adding another file in the same format adds that language to the list.
 
-ゲージライン CSV は任意です。「参照」で 1 つ以上選び、「クリア」で外します。読み込むと、CSV にある `category_id` が件数付きのチェックボックスで出ます。「全選択」「全解除」で切り替え、チェックした category だけ先端をカットします。CSV を選ばなければ、フルレングスのまま変換します。
+On the STEP → JSON tab, choose the input folder, output folder, and either a single folder or one JSON per subfolder, then press Run. Progress and the log update in place. Stop cancels the job, and Open output folder shows the result.
 
-「JSON マージ」では、JSON ファイルまたはフォルダ内の JSON を追加し、出力先を選んで「マージ実行」を押します。
+A gauge-line CSV is optional. Browse to one or more files, or Clear to remove them. After a CSV loads, its `category_id` values appear as checkboxes with counts. Select all and Clear all change the selection. Only checked categories are cut. With no CSV, conversion stays at full length.
+
+On the JSON Merge tab, add JSON files or every JSON file in a folder, choose the output path, and press Merge.
+
+CLI logs and help text stay in the language of the command-line tools. Changing the GUI language does not translate them.
 
 ## .bat
 
-`generate_holders.bat` に STEP フォルダをドロップすると、`.venv` の Python で `generate_holders.py` を実行します。出力先を省略すると `output\<フォルダ名>` です。
+Drop a STEP folder onto `generate_holders.bat` to run `generate_holders.py` with the `.venv` Python. If the output folder is omitted, the result goes to `output\<folder-name>`.
 
 ```bat
-generate_holders.bat "C:\path\to\holders\NIKKEN"
-generate_holders.bat "C:\path\to\holders\NIKKEN" "C:\path\to\output\nikken"
+generate_holders.bat ".\step_models\NIKKEN"
+generate_holders.bat ".\step_models\NIKKEN" ".\output\nikken"
 generate_holders.bat --help
 ```
 
-## 出力 JSON
+## Output JSON
 
-- 形式は `{"data": [...], "version": 37}` です。
-- 文字コードは UTF-8、改行は CRLF、インデントは 4 スペースです。
-- 各ホルダーは `type: holder`、`unit: millimeters` です。
-- 全セグメントの `height` は 0 より大きく、合計は `gaugeLength` と一致します。
+- The format is `{"data": [...], "version": 37}`.
+- Encoding is UTF-8, line endings are CRLF, and indentation is 4 spaces.
+- Each holder has `type: holder` and `unit: millimeters`.
+- Every segment `height` is greater than 0, and the heights sum to `gaugeLength`.
 
-## 対象外
+## Excluded models
 
-シャンク規格を判定できないモデル、信頼度が high でないモデル、破損した STEP、制限時間を超えたモデルは JSON に入れません。理由は `issues.csv` に残します。入力フォルダの STEP は変更しません。
+Models whose shank standard cannot be judged, models whose confidence is not high, damaged STEP files, and models that exceed the timeout are left out of the JSON. The reason is written to `issues.csv`. STEP files in the input folder are not modified.
 
-## English summary
+## Tests
 
-Generate Fusion holder JSON from STEP folders, merge libraries, and review CSV reports. Defaults are tolerance 0.02 mm, 60 segments, 60 second timeout, and plots off. Low-confidence models stay out of the JSON.
+Tests that need real STEP files run only when `HOLDER_TEST_ROOT` points at the parent folder of the holder STEP library. If the variable is unset, or a required file is missing, those tests are skipped.
+
+```bat
+.\.venv\Scripts\python.exe -m pytest
+```
